@@ -1,0 +1,93 @@
+name: Build Rzhaka Visuals
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Find and unpack the source
+        id: src
+        run: |
+          set -e
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            echo "dir=." >> "$GITHUB_OUTPUT"
+            echo "Using the unpacked source in the repository root."
+            exit 0
+          fi
+          zip=""
+          for z in $(ls -1 *.zip 2>/dev/null | sort -V -r); do
+            if unzip -l "$z" | grep -qE '(^|/)gradlew$'; then zip="$z"; break; fi
+            echo "Skipping $z: no gradlew inside (patch only)"
+          done
+          if [ -z "$zip" ]; then
+            echo "::error::No full project ZIP found. Upload rzhaka-visuals-source_5.zip to the repository root."
+            ls -la
+            exit 1
+          fi
+          echo "Using $zip"
+          echo "### Source: \`$zip\`" >> "$GITHUB_STEP_SUMMARY"
+          rm -rf mod && unzip -q -o "$zip" -d mod
+          if [ ! -f mod/gradlew ]; then
+            inner=$(dirname "$(find mod -maxdepth 3 -name gradlew | head -1)")
+            echo "Using folder $inner"
+            shopt -s dotglob; mv "$inner"/* mod/
+          fi
+          chmod +x mod/gradlew
+          echo "dir=mod" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle (with cache)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build the mod
+        id: build
+        working-directory: ${{ steps.src.outputs.dir }}
+        run: |
+          set -o pipefail
+          ./gradlew build --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+        continue-on-error: true
+
+      - name: Report compile errors
+        if: steps.build.outcome == 'failure'
+        run: |
+          log="$GITHUB_WORKSPACE/build.log"
+          {
+            echo "## Build failed"
+            echo
+            echo '```'
+            grep -E "error:|\.java:[0-9]+: |Mixin|FAILURE|What went wrong|> " "$log" | grep -v "^> Task" | head -80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep -E "\.java:[0-9]+: error:" "$log" | head -30 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
+          exit 1
+
+      - name: Upload the mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: rzhaka-visuals-jar
+          path: |
+            ${{ steps.src.outputs.dir }}/build/libs/*.jar
+            !${{ steps.src.outputs.dir }}/build/libs/*-sources.jar
+          if-no-files-found: error
